@@ -26,19 +26,24 @@
 URL自体が長くなってしまうという問題があります。
 
 ボディを送るためにPOSTにしたりすることもありますが、
-安全性も冪等正も保証せず、キャッシュもできないという問題があります。
+安全性も冪等性も保証せず、キャッシュもできないという問題があります。
 
-そこで提唱されたのが、　QUERY メソッドです。
+そこで提唱されたのが、QUERY メソッドです。
 一時期は SEARCH メソッドとして提唱されていました。
 そんな QUERYメソッドのキャッシュ戦略を見ていきましょう。
 
 ## この記事で分かること
 
-<!--
-- 対象読者: GET/POST は使うが、安全性・冪等性・キャッシュ制御は曖昧な入門〜中級者
-- 得られること: RFC を読むだけでは腹落ちしにくい「QUERY のキャッシュの仕組み」を、動くコードで理解できる
-- ゴール: QUERY メソッドの存在と、なぜ・どうキャッシュできるのかを自分の言葉で説明できるようになる
--->
+この記事は、GET / POST は普段から使うけれど、安全性・冪等性・キャッシュ制御まではあまり意識していない、という入門〜中級の方を対象にしています。RFC を読むだけだと腹落ちしにくい「QUERY のキャッシュの仕組み」を、axum で書いた動くデモで確かめながら理解していきます。
+
+具体的には、次のことが分かります。
+
+- QUERY メソッドが GET / POST のどの隙間を埋めるメソッドなのか
+- なぜボディを持つと、GET のように URL だけではキャッシュできないのか
+- ボディと Content-Type からキャッシュキーを作り、正規化でキーを安定させる方法（`no-transform` での制御も含む）
+- `Location` で「ボディ無しの GET」に橋渡しして、既存の CDN に乗せる流れ
+
+読み終えると、QUERY メソッドの存在と「なぜ・どうキャッシュできるのか」を、自分の言葉で説明できるようになるはずです。
 
 ## QUERY メソッドとは何か
 
@@ -48,9 +53,19 @@ URL自体が長くなってしまうという問題があります。
 - RFC 10008 の位置づけ（発行年・一次ソースへのリンク）
 -->
 
-QUERY メソッドは RFC 10008 で策定された新しい仕様です！
-これは BODYを含めれる　GET メソッドという感じになっていて、
+QUERY メソッドは RFC 10008（2026年6月発行）で策定された新しい仕様です！
+これはボディを持てる GET メソッドという感じになっていて、
 安全性と冪等性、それからキャッシュもできるようになっています。
+
+冒頭の「GET か POST か」を表にすると、QUERY がちょうど両者の隙間を埋めるメソッドだと分かります。
+
+| メソッド | ボディ | 安全 | 冪等 | キャッシュ |
+|---|---|---|---|---|
+| GET | ✗ | ✓ | ✓ | ✓ |
+| POST | ✓ | ✗ | ✗ | ✗（基本） |
+| QUERY | ✓ | ✓ | ✓ | ✓ |
+
+GET の「安全・冪等・キャッシュ可」はそのままに、POST の「ボディを送れる」を足したのが QUERY、というイメージです。
 
 ## なぜ QUERY はキャッシュが難しいのか
 
@@ -64,7 +79,7 @@ GETでのキャッシュは基本的にはURLを見れば良かったです。
 クエリパラメータの様な形でURLにクエリの情報が含まれていたからです。
 ただ、QUERYの場合は、ボディまで見る必要があります。
 またボディに含めるということは任意の形の情報でAPIに投げることができるので
-それに合わせたキャッシュを考えないと行けないです。
+それに合わせたキャッシュを考えないといけないです。
 
 <!--ETAG、IF-NONE-MATCH を使う方法もありますが、ヘッダーだけで済みました。-->
 
@@ -82,6 +97,40 @@ GETでのキャッシュは基本的にはURLを見れば良かったです。
 axum 0.8 で QUERY メソッドのルートを入れたデモサーバーを作りました。
 ボディにリクエストがあり、それをもって検索して、返却するような感じになります。
 
+検証環境は Rust（edition 2024）/ axum 0.8 / RFC 10008（2026年6月発行）です。
+挙動が見えるように、レスポンスには次のヘッダを付けています。
+
+- `X-Cache`: HIT / MISS
+- `X-Cache-Key`: 正規化後に算出したキャッシュキー（sha256）
+- `X-Computation-Count`: サーバが「重い検索」（300ms 模擬）を実行した累計回数。キャッシュが効くと増えません
+
+`cargo run` で起動して、まずは普通に QUERY を投げてみます。キャッシュが無いので `X-Cache: MISS`、検索が走って `X-Computation-Count` が増えます。
+
+```console
+$ curl -s -i -X QUERY localhost:3000/search \
+       -H 'content-type: application/json' \
+       -d '{"q":"rust","tags":["web"]}'
+HTTP/1.1 200 OK
+cache-control: max-age=30
+age: 0
+location: /search/51268f8e4ac13009
+x-cache: MISS
+x-cache-key: 51268f8e4ac130093b15cafe709abdbc2714c2e49aed104ae0ba5b11a81a4ea4
+x-computation-count: 1
+```
+
+同じボディをもう一度投げると、今度は検索を走らせずにキャッシュから返ります。`X-Computation-Count` は `1` のまま増えません。
+
+```console
+$ curl -s -i -X QUERY localhost:3000/search \
+       -H 'content-type: application/json' \
+       -d '{"q":"rust","tags":["web"]}'
+HTTP/1.1 200 OK
+x-cache: HIT
+x-cache-key: 51268f8e4ac130093b15cafe709abdbc2714c2e49aed104ae0ba5b11a81a4ea4
+x-computation-count: 1
+```
+
 
 ## 仕組み①：ボディから作るキャッシュキー
 
@@ -91,7 +140,7 @@ axum 0.8 で QUERY メソッドのルートを入れたデモサーバーを作�
 - curl 実演: 初回は MISS、computation-count が増える
 -->
 
-メディアタイプ（コンテントタイプ）とボディのハッシュからキャッシュキーを作ります。
+メディアタイプ（`Content-Type` から取り出した値）とボディのハッシュからキャッシュキーを作ります。
 これによって次回以降にクエリの代わりにキャッシュから取り出すということを模しています。
 
 例えばJSONしか受け付けないということがあればボディだけでキャッシュしても良いと思います。
@@ -165,6 +214,18 @@ fn is_json(content_type: &str) -> bool {
 }
 ```
 
+実際に、さっきと**キーの順番と空白を変えた**ボディを投げてみます。意味は同じなので、正規化によって同じ `X-Cache-Key` になり、`X-Cache: HIT`、`X-Computation-Count` も増えません。
+
+```console
+$ curl -s -i -X QUERY localhost:3000/search \
+       -H 'content-type: application/json' \
+       -d '{ "tags": ["web"] , "q": "rust" }'
+HTTP/1.1 200 OK
+x-cache: HIT
+x-cache-key: 51268f8e4ac130093b15cafe709abdbc2714c2e49aed104ae0ba5b11a81a4ea4
+x-computation-count: 1
+```
+
 ## 仕組み③：no-transform で正規化を止める
 
 <!--
@@ -188,6 +249,18 @@ fn request_has_no_transform(headers: &HeaderMap) -> bool {
 このフラグを `normalize()` に渡しているので、`no-transform` が付くと
 パース→再シリアライズを通さず、ボディがそのままキーになります。
 結果としてキー順や空白の違いがそのまま別キー = MISS になります。
+
+さっき HIT したのと**同じ内容**でも、`cache-control: no-transform` を付けると正規化が止まるので、`X-Cache-Key` が変わって `X-Cache: MISS`、`X-Computation-Count` も増えます。
+
+```console
+$ curl -s -i -X QUERY localhost:3000/search \
+       -H 'content-type: application/json' -H 'cache-control: no-transform' \
+       -d '{ "tags": ["web"] , "q": "rust" }'
+HTTP/1.1 200 OK
+x-cache: MISS
+x-cache-key: e6e607da5d505dac7bd56c7466fbed3de63b5f27449b09b680931d07ab880296
+x-computation-count: 2
+```
 
 ## 仕組み④：Location で"ボディ無し GET"に橋渡しする
 
@@ -233,6 +306,18 @@ async fn handle_get_resource(Path(id): Path<String>, State(state): State<AppStat
 }
 ```
 
+最初の QUERY が返した `Location: /search/51268f8e4ac13009` を、今度は**ボディ無しの単純な GET**で叩いてみます。ボディを送っていないのに、同じ結果が `X-Cache: HIT` で返ります。
+
+```console
+$ curl -s -i localhost:3000/search/51268f8e4ac13009
+HTTP/1.1 200 OK
+location: /search/51268f8e4ac13009
+x-cache: HIT
+x-computation-count: 2
+```
+
+ここまで来れば、以降は URL だけでキャッシュできるので、既存の CDN やキャッシュ基盤にそのまま乗せられます。
+
 ここで注意なのがあくまでキャッシュなのでGETのURLは無効化される可能性があります。
 その場合クライアント側で QUERYで再度リクエストを送る必要があります。
 
@@ -259,7 +344,7 @@ MAX_AGEで再計算させること
 -->
 
 見てもらったように
-ボディを正規化した後にContentTypeと合わせてキー化してキャッシュできます。
+ボディを正規化した後に `Content-Type` と合わせてキー化してキャッシュできます。
 またLocationでGETで取得するようにできます。
 
 まだインフラとかでサポートされるまで本格的に採用しづらいですが、一度触ってみると面白いです。
